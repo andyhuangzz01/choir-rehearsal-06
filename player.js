@@ -142,7 +142,11 @@ if(Number($('voice').value)===0&&Number($('backing').value)===0){$('backing').va
 function current(){return dragTime??pendingTime??audio.currentTime??0}
 function setPosition(t){
   t=clamp(t,0,duration);
+  if(stream)wantPart(t);
   if(audio.readyState<1||audio.error||fetching){pendingTime=t;return}
+  if(nativeMode&&t>0&&(!audio.seekable.length||audio.seekable.end(audio.seekable.length-1)<t)){
+    loadSeekableOriginal(t);return;
+  }
   pendingTime=null;audio.currentTime=Math.min(t,audio.duration||duration)
 }
 function syncPlay(){
@@ -168,7 +172,7 @@ async function play(){
     }
   }finally{loading=false;syncPlay()}
 }
-function toggle(){if(playQueued){playQueued=false;syncPlay();return}if(audio.error||problem){retryAudio();return}if(audio.paused||audio.ended)play();else audio.pause()}
+function toggle(){if(playQueued){playQueued=false;syncPlay();return}if(audio.error||problem){queuePlay();return}if(audio.paused||audio.ended)play();else audio.pause()}
 playBtn.onclick=toggle;
 audio.onloadedmetadata=()=>{if(pendingTime!==null)setPosition(pendingTime);draw(true)};
 audio.onplay=audio.onplaying=audio.onpause=syncPlay;
@@ -443,103 +447,298 @@ document.addEventListener('keydown',e=>{
 window.onresize=()=>{cancelAnimationFrame(layoutTimer);layoutTimer=requestAnimationFrame(layout)};
 if(window.ResizeObserver){const observer=new ResizeObserver(window.onresize);observer.observe(panel);observer.observe(canvas)}
 
-// The public host can return a whole file for a byte-range request. Use a single
-// local object URL to support precise jumps and looping on every browser.
-const audioUrl='./chorus-06.mp3', audioBytes=8725776;
-const offlineCache='choir-rehearsal-06-media-v1';
-async function localAudio(){
-  if(!('caches' in window))return null;
-  try{
-    const cache=await caches.open(offlineCache);
-    const hit=await cache.match(audioUrl);
-    if(!hit)return null;
-    const stored=await hit.blob();
-    if(stored.size===audioBytes)return stored;
-  }catch(e){}
-  return null;
+// One continuous AAC-LC encode, cut on MP4 fragment boundaries without
+// re-encoding individual clips. Each pair = base media decode time and bytes.
+// The first file also contains the init segment. Left = backing, right = guide.
+const parts=[[0,65243],[176128,130832],[528384,131094],[880640,132392],[1232896,130573],[1585152,130284],[1937408,130339],[2289664,130577],[2641920,130899],[2994176,129350],[3346432,130431],[3698688,130051],[4050944,130609],[4403200,130449],[4755456,129859],[5107712,130271],[5459968,130156],[5812224,130422],[6164480,130481],[6516736,129982],[6868992,129892],[7221248,129909],[7573504,129836],[7925760,129828],[8278016,130057],[8630272,129834],[8982528,129960],[9334784,129936],[9687040,129547],[10039296,129782],[10391552,130337],[10743808,129846],[11096064,129832],[11448320,129894],[11800576,129795],[12152832,129814],[12505088,129927],[12857344,129893],[13209600,130302],[13561856,130025],[13914112,129751],[14266368,129872],[14618624,129921],[14970880,129831],[15323136,129953],[15675392,131150]];
+const mime='audio/mp4; codecs="mp4a.40.2"';
+const partCache='choir-rehearsal-06-aac-v1', oldCache='choir-rehearsal-06-media-v1';
+const original='./chorus-06.mp3', originalSize=8725776;
+const partUrl=i=>'./mix06/'+two(i)+'.m4s';
+const partStart=i=>i>=parts.length ? duration : Math.max(0,(parts[i][0]-1024)/44100);
+function partAt(t){
+  let i=0;
+  while(i+1<parts.length&&partStart(i+1)<=t)++i;
+  return i;
 }
-async function rememberAudio(blob){
-  if(!('caches' in window))return;
-  try{
-    const cache=await caches.open(offlineCache);
-    await cache.put(audioUrl,new Response(blob,{headers:{'Content-Type':'audio/mpeg'}}));
-  }catch(e){}
-}
-let waiting=null, problem=false, lastKnown=0, localStream=null, fetching=false, playQueued=false;
+
+let waiting=null,problem=false,lastKnown=0,localStream=null,fetching=false,playQueued=false;
+let stream=null, nativeMode=false;
 function network(message='',failed=false){
   const el=$('network');el.hidden=!message;
   q(el,'span').textContent=message;$('retry').hidden=!failed;
   el.classList.toggle('failure',failed);
 }
 function buffering(){
-  clearTimeout(waiting);waiting=setTimeout(()=>{
-    if(!problem&&!fetching&&!audio.paused&&(audio.readyState<3||audio.seeking))network('正在缓冲音频…')
-  },550)
+  if(waiting||problem)return;
+  waiting=setTimeout(()=>{
+    waiting=null;
+    if(!problem&&!audio.paused&&(audio.readyState<3||audio.seeking))network('正在缓冲这一段…');
+  },450);
 }
 function clearNetwork(){
-  clearTimeout(waiting);if(!problem&&!fetching)network()
+  clearTimeout(waiting);waiting=null;
+  if(!problem&&!fetching)network();
 }
 function failAudio(){
   if(problem)return;
-  if(!pendingTime&&lastKnown>0)pendingTime=lastKnown;
-  playQueued=false;fetching=false;loading=false;problem=true;clearTimeout(waiting);
-  network(navigator.onLine===false?'网络已断开':'音频加载失败',true);syncPlay()
+  const t=pendingTime??(audio.currentTime||lastKnown);
+  problem=true;playQueued=false;fetching=false;loading=false;
+  audio.pause();pendingTime=t;
+  clearTimeout(waiting);waiting=null;
+  network(navigator.onLine===false?'网络已断开':'音频加载失败',true);
+  syncPlay();
 }
-async function download(){
-  if(fetching)return;
-  const retrying=problem;
-  fetching=true;problem=false;loading=false;syncPlay();
-  network('正在加载音频…');
-  const ac=new AbortController();let timer;
-  const monitor=()=>{clearTimeout(timer);timer=setTimeout(()=>ac.abort(),28000)};
+// Private / embedded browsers can reject storage or leave a cache request
+// pending. A slow cache must never hold the play button hostage.
+async function cacheRead(job){
+  let timer;
   try{
-    let blob=retrying?null:await localAudio();
-    if(!blob){
-    monitor();
-    const r=await fetch(audioUrl,{signal:ac.signal,cache:retrying?'reload':'default'});
-    if(!r.ok)throw Error('status');
-    const pieces=[];let count=0;
+    return await Promise.race([job(),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1250)})]);
+  }catch(e){return null}
+  finally{clearTimeout(timer)}
+}
+function openCache(name){return cacheRead(()=>caches.open(name))}
+async function cachedFile(cache,url,size){
+  if(!cache)return null;
+  try{
+    const hit=await cacheRead(()=>cache.match(url));
+    if(hit){
+      const blob=await cacheRead(()=>hit.blob());
+      if(blob?.size===size)return blob;
+      if(blob)cache.delete(url).catch(()=>{});
+    }
+  }catch(e){}
+  return null;
+}
+async function readPart(i,controller,retry){
+  // A timeout measures inactivity, not the total time on a slow connection.
+  let timeout;
+  const reset=()=>{clearTimeout(timeout);timeout=setTimeout(()=>controller.abort(),9000)};
+  const size=parts[i][1];
+  try{
+    reset();
+    const r=await fetch(partUrl(i),{signal:controller.signal,cache:retry?'reload':'default'});
+    if(!r.ok)throw Error('HTTP '+r.status);
+    let bytes;
     if(r.body?.getReader){
       const reader=r.body.getReader();
-      let percent=-1;
+      bytes=new Uint8Array(size);
+      let count=0;
       while(true){
         const {done,value}=await reader.read();
         if(done)break;
-        monitor();pieces.push(value);count+=value.byteLength;
-        const n=Math.min(99,Math.floor(count*100/audioBytes));
-        if(n!==percent){network('正在加载音频 '+n+'%');percent=n}
+        reset();
+        bytes.set(value,count);count+=value.length;
       }
-    }else{
-      const data=await r.arrayBuffer();pieces.push(data);count=data.byteLength
+      if(count!==size)throw Error('truncated fragment');
+    }else bytes=new Uint8Array(await r.arrayBuffer());
+    if(bytes.length!==size||String.fromCharCode(...bytes.subarray(4,8))!==(i?'moof':'ftyp'))throw Error('bad fragment');
+    return bytes;
+  }finally{clearTimeout(timeout)}
+}
+function useSource(url){
+  if(localStream?.startsWith('blob:'))URL.revokeObjectURL(localStream);
+  localStream=url;
+  const rate=audio.playbackRate||1;
+  audio.preload='auto';audio.src=url;audio.load();applySpeed(rate);
+  fetching=false;
+  if(playQueued){playQueued=false;play()}
+  else syncPlay();
+}
+function stopStream(){
+  const s=stream;
+  if(!s)return;
+  stream=null;
+  clearTimeout(s.openTimer);clearTimeout(s.retry);
+  s.request?.abort();
+}
+function useOriginal(){
+  // Native progressive playback for older webviews without AAC MediaSource.
+  if(nativeMode)return failAudio();
+  const resume=playQueued||!audio.paused;
+  pendingTime=pendingTime??(audio.currentTime||lastKnown);
+  stopStream();nativeMode=true;
+  playQueued=resume;audio.disableRemotePlayback=false;
+  useSource(original);
+}
+// Some embedded players can stream MP3 but cannot seek when the host
+// ignores HTTP Range. Only in that situation, switch to the original
+// complete-file path, remember the requested position, and keep the mix.
+async function loadSeekableOriginal(t){
+  pendingTime=t;
+  if(fetching)return;
+  fetching=true;
+  playQueued=playQueued||!audio.paused;
+  audio.pause();syncPlay();
+  network('正在准备跳转…');
+  const ac=new AbortController();
+  let timer;
+  const monitor=()=>{clearTimeout(timer);timer=setTimeout(()=>ac.abort(),26000)};
+  try{
+    const cache=await openCache(oldCache);
+    let blob=await cachedFile(cache,original,originalSize);
+    if(!blob){
+      monitor();
+      const r=await fetch(original,{signal:ac.signal});
+      if(!r.ok)throw Error('original');
+      if(r.body?.getReader){
+        const reader=r.body.getReader(),blocks=[];
+        while(true){
+          const {value,done}=await reader.read();if(done)break;
+          monitor();blocks.push(value);
+        }
+        blob=new Blob(blocks,{type:'audio/mpeg'});
+      }else blob=await r.blob();
+      if(blob.size!==originalSize)throw Error('incomplete');
+      if(cache)cache.put(original,new Response(blob,{headers:{'Content-Type':'audio/mpeg'}})).catch(()=>{});
     }
-    if(count!==audioBytes)throw Error('size');
-    blob=new Blob(pieces,{type:'audio/mpeg'});
-    rememberAudio(blob);
+    nativeMode=false;useSource(URL.createObjectURL(blob));clearNetwork();
+  }catch(e){failAudio()}finally{clearTimeout(timer)}
+}
+function wantPart(t){
+  const s=stream;
+  if(!s)return;
+  const target=partAt(t);
+  // ManagedMediaSource may evict buffered media on a phone under pressure.
+  // Refill a missing target from the per-part cache without a page reload.
+  if(s.appended.has(target)&&s.buffer&&!s.buffer.updating){
+    const probe=(partStart(target)+partStart(target+1))/2;
+    const ranges=s.buffer.buffered;
+    let kept=false;
+    for(let j=0;j<ranges.length;++j)if(ranges.start(j)<=probe&&ranges.end(j)>probe)kept=true;
+    if(!kept)s.appended.delete(target);
+  }
+  if(s.target!==target){
+    s.target=target;
+    if(s.request&&s.index!==0&&s.index!==target&&!s.appended.has(target)){
+      // A jump must not wait for a slow download at the old position.
+      s.cancel=true;s.request.abort();
     }
-    if(localStream)URL.revokeObjectURL(localStream);
-    localStream=URL.createObjectURL(blob);
-    const rate=audio.playbackRate||1;
-    audio.preload='auto';audio.src=localStream;audio.load();applySpeed(rate);
-    fetching=false;clearNetwork();
-    if(playQueued){playQueued=false;play()}
-    else syncPlay()
-  }catch(e){failAudio()}
-  finally{clearTimeout(timer)}
+    clearTimeout(s.retry);s.retry=null;
+  }
+  pump(s);
+}
+function nextPart(s){
+  if(!s.appended.has(0))return 0;
+  for(let k=0;k<parts.length;k++){
+    const i=(s.target+k)%parts.length;
+    if(!s.appended.has(i)&&(!s.failed.has(i)||i===s.target))return i;
+  }
+  return -1;
+}
+async function pump(s){
+  if(s!==stream||!s.buffer||s.busy||s.buffer.updating||s.retry||problem||s.media.readyState==='closed')return;
+  const i=nextPart(s);
+  if(i<0){
+    if(s.appended.size===parts.length&&s.media.readyState==='open')s.media.endOfStream();
+    return;
+  }
+  s.busy=true;s.index=i;s.cancel=false;
+  const ac=s.request=new AbortController();
+  let bytes;
+  try{
+    const cache=await s.cache;
+    const url=partUrl(i);
+    const blob=await cachedFile(cache,url,parts[i][1]);
+    if(s!==stream||s.cancel)return;
+    bytes=blob ? new Uint8Array(await blob.arrayBuffer()) : await readPart(i,ac,s.attempts.has(i));
+    if(!blob&&cache){
+      const res=new Response(bytes,{headers:{'Content-Type':'audio/mp4'}});
+      cache.put(url,res).catch(()=>{});
+    }
+    s.failed.delete(i);s.attempts.delete(i);
+  }catch(e){
+    if(s!==stream||s.cancel)return;
+    const n=(s.attempts.get(i)||0)+1;
+    s.attempts.set(i,n);
+    const urgent=i===0||i===s.target;
+    if(n<3){
+      if(urgent)network('正在重新连接…');
+      s.retry=setTimeout(()=>{s.retry=null;pump(s)},400*n);
+    }else if(urgent)failAudio();
+    else s.failed.add(i); // Never interrupt audio because a future part failed.
+    return;
+  }finally{
+    s.request=null;
+    if(!bytes||s.cancel){
+      s.busy=false;
+      if(s===stream&&!s.retry&&!problem)queueMicrotask(()=>pump(s));
+    }
+  }
+  if(s!==stream||s.cancel)return;
+  try{s.buffer.appendBuffer(bytes)}catch(e){useOriginal()}
+}
+function beginStream(Media){
+  const media=new Media();
+  const s=stream={media,cache:openCache(partCache),target:partAt(pendingTime??0),
+    appended:new Set(),failed:new Set(),attempts:new Map()};
+  if(Media===window.ManagedMediaSource)audio.disableRemotePlayback=true;
+  s.openTimer=setTimeout(()=>{if(s===stream&&!s.buffer)useOriginal()},6000);
+  media.addEventListener('sourceopen',()=>{
+    if(s!==stream||s.buffer)return;
+    clearTimeout(s.openTimer);
+    try{
+      const buffer=s.buffer=media.addSourceBuffer(mime);
+      media.duration=duration;
+      // Compensate the single AAC encoder priming frame, including on jumps.
+      buffer.timestampOffset=-1024/44100;
+      buffer.addEventListener('error',()=>{if(s===stream)useOriginal()});
+      buffer.addEventListener('updateend',()=>{
+        if(s!==stream)return;
+        s.appended.add(s.index);s.busy=false;
+        if(s.appended.has(s.target))clearNetwork();
+        pump(s);
+      });
+      pump(s);
+    }catch(e){useOriginal()}
+  });
+  useSource(URL.createObjectURL(media));
+}
+async function download(){
+  if(fetching)return;
+  fetching=true;problem=false;loading=false;syncPlay();
+  network('正在准备音频…');
+  // Keep a rehearsal that was already cached by the old site. Every new
+  // visit without that file uses the lightweight fragments when supported.
+  const saved=await cachedFile(await openCache(oldCache),original,originalSize);
+  if(saved){
+    useSource(URL.createObjectURL(saved));clearNetwork();return;
+  }
+  try{
+    const Media=[window.MediaSource,window.ManagedMediaSource].find(m=>m?.isTypeSupported?.(mime));
+    if(Media){beginStream(Media);return}
+  }catch(e){}
+  useOriginal();
 }
 function queuePlay(){
   try{
     makeBus();
     if(ctx.state!=='running')ctx.resume().catch(()=>{});
     playQueued=true;
-    if(!fetching)download();
-    syncPlay()
+    if(!fetching)restartLoading();
+    syncPlay();
   }catch(e){note('请使用系统浏览器打开链接以播放音频。',4200)}
 }
-function retryAudio(){queuePlay()}
-$('retry').onclick=retryAudio;
-audio.addEventListener('waiting',buffering);
+function restartLoading(){
+  problem=false;
+  if(stream&&!audio.error){
+    stream.attempts.clear();stream.failed.clear();
+    playQueued=false;network('正在重新连接…');
+    setPosition(pendingTime??lastKnown);play();return;
+  }
+  stopStream();nativeMode=false;download();
+}
+$('retry').onclick=queuePlay;
+audio.addEventListener('waiting',()=>{
+  if(stream&&!problem&&!audio.seeking&&pendingTime===null)wantPart(audio.currentTime+.05);
+  buffering();
+});
 audio.addEventListener('seeking',buffering);
 audio.addEventListener('stalled',buffering);
+audio.addEventListener('timeupdate',()=>{
+  if(stream&&!problem&&!audio.seeking&&pendingTime===null)wantPart(audio.currentTime+.05);
+});
 try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden||audio.paused||!ctx)return;
@@ -556,7 +755,7 @@ audio.addEventListener('pause',clearNetwork);
 audio.addEventListener('timeupdate',()=>{
   if(audio.currentTime>0&&!audio.error&&!audio.seeking)lastKnown=audio.currentTime
 });
-audio.addEventListener('error',()=>{if(!fetching)failAudio()});
+audio.addEventListener('error',()=>{if(stream)useOriginal();else if(!fetching&&nativeMode)loadSeekableOriginal(pendingTime??lastKnown);else if(!fetching)failAudio()});
 window.addEventListener('online',()=>{if(problem)network('网络已恢复',true)});
 const sharing=$('sharing');
 function closeShare(){
@@ -595,6 +794,6 @@ download();
 
 changeSize(0);syncPlay();requestAnimationFrame(update);document.fonts?.ready.then(layout);
 
-if('serviceWorker' in navigator && location.protocol==='https:'){
+if('serviceWorker' in navigator && window.isSecureContext){
   navigator.serviceWorker.register('./rehearsal-sw.js',{scope:'./'}).catch(()=>{});
 }

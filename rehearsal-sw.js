@@ -1,6 +1,6 @@
-const shell='choir-rehearsal-06-ui-v2';
+const shell='choir-rehearsal-06-ui-v3';
 const root=self.registration.scope;
-const assets=['./','icon.png','rehearsal.css?v=2','player.js?v=2','cover.jpg',
+const assets=['./','icon.png','rehearsal.css?v=2','player.js?v=3','cover.jpg',
   'rehearsal-qr.png','pitch-shift.js','stretch-core.js'].map(n=>new URL(n,root).href);
 const index=new URL('index.html',root).href;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
@@ -10,7 +10,7 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
   await self.skipWaiting();
 })()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
-  await caches.delete('choir-rehearsal-06-ui-v1');
+  await Promise.all(['v1','v2'].map(v=>caches.delete('choir-rehearsal-06-ui-'+v)));
   await self.clients.claim();
 })()));
 self.addEventListener('fetch',event=>{
