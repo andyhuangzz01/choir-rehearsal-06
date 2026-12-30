@@ -19,6 +19,16 @@ function note(text,ms=2250){
 // The browser reads a single, sample-aligned stream. Left = backing, right = guide.
 // Split before the level controls and duplicate the mono sum to both outputs.
 const audio=new Audio();audio.preload='metadata';audio.setAttribute('playsinline','');audio.preservesPitch=true;audio.webkitPreservesPitch=true;
+// Disconnect the guide after its fade. Leave the backing gain connected
+// even at zero, so Chromium keeps the media clock running with both muted.
+let guideConnected=false,guideCut;
+function routeGuide(active){
+  if(active===guideConnected)return;
+  if(active){
+    vols.voice.connect(bus,0,0);vols.voice.connect(bus,0,1);
+  }else vols.voice.disconnect(bus);
+  guideConnected=active;
+}
 let ctx,src,split,bus,vols={},loading=false,dragTime=null,pendingTime=null;
 function makeBus(){
   if(ctx && bus)return;
@@ -29,7 +39,9 @@ function makeBus(){
   bus=ctx.createChannelMerger(2);
   ['backing','voice'].forEach((id,i)=>{
     const g=ctx.createGain();g.gain.value=Number($(id).value)/100;
-    split.connect(g,i,0);g.connect(bus,0,0);g.connect(bus,0,1);vols[id]=g;
+    split.connect(g,i,0);vols[id]=g;
+    if(id==='voice')routeGuide(g.gain.value>0);
+    else{g.connect(bus,0,0);g.connect(bus,0,1)}
   });
   bus.connect(ctx.destination)
 }
@@ -123,22 +135,64 @@ if($('pitchControl')){
   $('pitchReset').onclick=()=>choosePitch(0);
   displayPitch();
 }
+// Apply real gain to each stem, including an exact zero. Flush any prior
+// ramp before scheduling the next one when the thumb moves rapidly.
+function applyLevel(id){
+  const gain=vols[id]?.gain;
+  if(!gain)return;
+  const value=Number($(id).value)/100;
+  if(id==='voice'){
+    clearTimeout(guideCut);
+    if(value>0)routeGuide(true);
+    else guideCut=setTimeout(()=>{if(Number($('voice').value)===0)routeGuide(false)},35);
+  }
+  const t=ctx.currentTime;
+  if(ctx.state!=='running'||audio.paused){
+    gain.cancelScheduledValues(t);
+    gain.setValueAtTime(value,t);
+    return;
+  }
+  const start=gain.value;
+  gain.cancelScheduledValues(t);
+  gain.setValueAtTime(start,t);
+  gain.linearRampToValueAtTime(value,t+.012);
+}
+function refreshLevels(){applyLevel('voice');applyLevel('backing')}
 for(const [id,button,key,symbol,txt] of [['voice','mv','ov','mic','人声'],['backing','mb','ob','song','伴奏']]){
-  const el=$(id),btn=$(button);let last=Number(preference(id+'Restore'))||Number(el.value);
+  const el=$(id),btn=$(button),initial=Number(el.defaultValue);
+  const savedLevel=Number(preference(id+'Restore'));
+  // Older versions persisted the last tiny drag step before zero as the
+  // unmute level. Only migrate that stale restore value, not a live setting.
+  let last=Number(preference(id+'Unmute'))||(savedLevel>=10?savedLevel:initial);
   if(preference(id)!==null)el.value=preference(id);
   function change(){
     const n=Number(el.value);
     $(key).textContent=n+'%';el.style.setProperty('--amount',n+'%');el.setAttribute('aria-valuetext',n+'%');
-    if(n>0){last=n;save(id+'Restore',n)}
     btn.setAttribute('aria-pressed',String(!n));btn.setAttribute('aria-label',n?'静音'+txt:'恢复'+txt);
     icon(btn,n?symbol:'mute');
-    if(vols[id]){const gain=vols[id].gain;gain.cancelScheduledValues(ctx.currentTime);gain.setTargetAtTime(n/100,ctx.currentTime,.012)}
-    save(id,n);
+    applyLevel(id);
   }
-  change();el.oninput=change;
-  btn.onclick=()=>{el.value=Number(el.value)?0:last;change();note(Number(el.value)?txt+'已恢复':txt+'已静音',1200)}
+  function commit(){
+    const n=Number(el.value);
+    if(n>0){last=n;save(id+'Unmute',n)}
+    save(id,n);
+    change();
+  }
+  // Preview during a gesture, but remember only the final selected volume.
+  // Some mobile webviews send change without input, or only a touch release.
+  change();el.oninput=change;el.onchange=commit;
+  el.addEventListener('pointerup',()=>requestAnimationFrame(commit));
+  el.addEventListener('touchend',()=>requestAnimationFrame(commit),{passive:true});
+  el.addEventListener('blur',commit);
+  btn.onclick=()=>{
+    if(Number(el.value)>0){last=Number(el.value);save(id+'Unmute',last);el.value=0}
+    else el.value=last;
+    commit();
+    note(Number(el.value)?txt+'已恢复到 '+el.value+'%':txt+'已静音',1200)
+  };
 }
-if(Number($('voice').value)===0&&Number($('backing').value)===0){$('backing').value=100;$('backing').oninput()}
+if(Number($('voice').value)===0&&Number($('backing').value)===0){$('backing').value=100;$('backing').onchange()}
+audio.addEventListener('playing',refreshLevels);
 function current(){return dragTime??pendingTime??audio.currentTime??0}
 function setPosition(t){
   t=clamp(t,0,duration);
@@ -541,7 +595,9 @@ async function readPart(i,controller,retry){
     return bytes;
   }finally{clearTimeout(timeout)}
 }
-function useSource(url){
+let cachedSource=false;
+function useSource(url,fromCache=false){
+  cachedSource=fromCache;
   if(localStream?.startsWith('blob:'))URL.revokeObjectURL(localStream);
   localStream=url;
   const rate=audio.playbackRate||1;
@@ -699,15 +755,82 @@ function beginStream(Media){
   });
   useSource(URL.createObjectURL(media));
 }
+// In WebKit an MSE element may be audibly playing while its Web Audio
+// source is silent. A normal audio file (or a complete local Blob) feeds
+// the actual two channels to the splitter on those devices.
+const ua=navigator.userAgent;
+const appleMedia=/iPhone|iPad|iPod/.test(ua)||
+  (/AppleWebKit/.test(ua)&&!/Chrome\/|Chromium\/|Android/.test(ua))||
+  (navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const fileMix=appleMedia||new URLSearchParams(location.search).get('mix')==='1';
+
+async function joinedRehearsal(){
+  // Reuse the existing lightweight download. No new audio request is
+  // needed if the complete AAC was cached on a previous rehearsal.
+  const c=await openCache(partCache);
+  if(!c)return null;
+  const keys=await cacheRead(()=>c.keys());
+  if(!keys||keys.length<parts.length)return null;
+  const chunks=await Promise.all(parts.map((p,i)=>cachedFile(c,partUrl(i),p[1])));
+  return chunks.every(Boolean)?new Blob(chunks,{type:'audio/mp4'}):null;
+}
+
+// Catch other embedded players that bypass the mixer, or collapse the
+// channels to mono, before the user has to discover this by muting a stem.
+let checkInput=null;
+function monitorStems(){
+  if(checkInput||!stream||!ctx||!split)return;
+  const taps=[0,1].map(i=>{
+    const meter=ctx.createAnalyser();meter.fftSize=512;
+    split.connect(meter,i);
+    return meter;
+  });
+  const l=new Float32Array(512),r=new Float32Array(512);
+  let bad=0,good=0,last=-1;
+  function done(){
+    audio.removeEventListener('timeupdate',checkInput);
+    for(const tap of taps)split.disconnect(tap);
+    checkInput=null;
+  }
+  checkInput=()=>{
+    if(!stream){done();return}
+    const t=audio.currentTime;
+    if(audio.paused||audio.seeking||audio.readyState<2||ctx.state!=='running'||t<.6||t>359.8){
+      last=-1;bad=0;return;
+    }
+    if(t-last<.08&&t>=last)return;
+    if(t<last||t-last>1)bad=0;
+    last=t;
+    taps[0].getFloatTimeDomainData(l);taps[1].getFloatTimeDomainData(r);
+    let delta=0;
+    for(let i=0;i<l.length;i++)delta+=Math.abs(l[i]-r[i]);
+    if(delta>.01){bad=0;if(++good>=3)done();return}
+    if(++bad>=7){
+      done();
+      note('已切换播放方式，保持人声和伴奏独立。',2300);
+      useOriginal();
+    }
+  };
+  audio.addEventListener('timeupdate',checkInput);
+}
+audio.addEventListener('playing',monitorStems);
+
 async function download(){
   if(fetching)return;
   fetching=true;problem=false;loading=false;syncPlay();
   network('正在准备音频…');
-  // Keep a rehearsal that was already cached by the old site. Every new
-  // visit without that file uses the lightweight fragments when supported.
+  // Reuse a complete download first. Stream fragments only on browsers
+  // that can route the two audio channels through the level controls.
   const saved=modeButton?null:await cachedFile(await openCache(oldCache),original,originalSize);
   if(saved){
-    useSource(URL.createObjectURL(saved));clearNetwork();return;
+    useSource(URL.createObjectURL(saved),true);clearNetwork();return;
+  }
+  if(fileMix){
+    const joined=await cacheRead(joinedRehearsal);
+    if(joined){
+      useSource(URL.createObjectURL(joined),true);clearNetwork();return;
+    }
+    useOriginal();return;
   }
   try{
     const Media=[window.MediaSource,window.ManagedMediaSource].find(m=>m?.isTypeSupported?.(mime));
@@ -724,7 +847,10 @@ if(modeButton){
       return;
     }
     const resumeAt=pendingTime??(audio.currentTime||lastKnown);
-    const useMP3=!!stream;
+    if(fileMix&&nativeMode){
+      playQueued=true;loadSeekableOriginal(resumeAt);return;
+    }
+    const useMP3=!!stream||fileMix;
     stopStream();
     problem=false;nativeMode=false;loading=false;
     clearNetwork();
@@ -783,7 +909,12 @@ audio.addEventListener('pause',clearNetwork);
 audio.addEventListener('timeupdate',()=>{
   if(audio.currentTime>0&&!audio.error&&!audio.seeking)lastKnown=audio.currentTime
 });
-audio.addEventListener('error',()=>{if(stream)useOriginal();else if(!fetching&&nativeMode)loadSeekableOriginal(pendingTime??lastKnown);else if(!fetching)failAudio()});
+audio.addEventListener('error',()=>{
+  if(fetching)return;
+  if(stream||cachedSource)useOriginal();
+  else if(nativeMode)loadSeekableOriginal(pendingTime??lastKnown);
+  else failAudio();
+});
 window.addEventListener('online',()=>{if(problem)network('网络已恢复',true)});
 const sharing=$('sharing');
 function closeShare(){
