@@ -452,9 +452,13 @@ if(window.ResizeObserver){const observer=new ResizeObserver(window.onresize);obs
 // The first file also contains the init segment. Left = backing, right = guide.
 const parts=[[0,65243],[176128,130832],[528384,131094],[880640,132392],[1232896,130573],[1585152,130284],[1937408,130339],[2289664,130577],[2641920,130899],[2994176,129350],[3346432,130431],[3698688,130051],[4050944,130609],[4403200,130449],[4755456,129859],[5107712,130271],[5459968,130156],[5812224,130422],[6164480,130481],[6516736,129982],[6868992,129892],[7221248,129909],[7573504,129836],[7925760,129828],[8278016,130057],[8630272,129834],[8982528,129960],[9334784,129936],[9687040,129547],[10039296,129782],[10391552,130337],[10743808,129846],[11096064,129832],[11448320,129894],[11800576,129795],[12152832,129814],[12505088,129927],[12857344,129893],[13209600,130302],[13561856,130025],[13914112,129751],[14266368,129872],[14618624,129921],[14970880,129831],[15323136,129953],[15675392,131150]];
 const mime='audio/mp4; codecs="mp4a.40.2"';
-const partCache='choir-rehearsal-06-aac-v1', oldCache='choir-rehearsal-06-media-v1';
-const original='./chorus-06.mp3', originalSize=8725776;
-const partUrl=i=>'./mix06/'+two(i)+'.m4s';
+// play.html is a separate entry for embedded browsers stuck on the old
+// offline shell. Isolate its media cache; never clear a user's normal cache.
+const modeButton=$('mode');
+const alternate=modeButton?'?compat=1':'';
+const partCache='choir-rehearsal-06-aac-v1'+alternate, oldCache='choir-rehearsal-06-media-v1';
+const original='./chorus-06.mp3'+alternate, originalSize=8725776;
+const partUrl=i=>'./mix06/'+two(i)+'.m4s'+alternate;
 const partStart=i=>i>=parts.length ? duration : Math.max(0,(parts[i][0]-1024)/44100);
 function partAt(t){
   let i=0;
@@ -701,7 +705,7 @@ async function download(){
   network('正在准备音频…');
   // Keep a rehearsal that was already cached by the old site. Every new
   // visit without that file uses the lightweight fragments when supported.
-  const saved=await cachedFile(await openCache(oldCache),original,originalSize);
+  const saved=modeButton?null:await cachedFile(await openCache(oldCache),original,originalSize);
   if(saved){
     useSource(URL.createObjectURL(saved));clearNetwork();return;
   }
@@ -710,6 +714,30 @@ async function download(){
     if(Media){beginStream(Media);return}
   }catch(e){}
   useOriginal();
+}
+if(modeButton){
+  modeButton.onclick=()=>{
+    // Recreate the audio element source on the current gesture, retaining
+    // the gain controls and pitch shifter. Don't wait for a stalled request.
+    if(fetching){
+      note('若长时间没有声音，请用手机自带浏览器打开。',4500);
+      return;
+    }
+    const resumeAt=pendingTime??(audio.currentTime||lastKnown);
+    const useMP3=!!stream;
+    stopStream();
+    problem=false;nativeMode=false;loading=false;
+    clearNetwork();
+    pendingTime=resumeAt;
+    playQueued=true;
+    if(useMP3){
+      useOriginal();
+      note('已切换到 MP3 直接播放');
+    }else{
+      download();
+      note('正在重新加载音频');
+    }
+  };
 }
 function queuePlay(){
   try{
