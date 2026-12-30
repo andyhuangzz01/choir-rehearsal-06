@@ -33,6 +33,96 @@ function makeBus(){
   });
   bus.connect(ctx.destination)
 }
+// Do not change audio.playbackRate to transpose. The speed menu owns tempo.
+// The dry path stays connected during initialization and on unsupported devices.
+const pitchLimit=6;
+let semitones=0, pitchNode=null, pitchPending=null, pitchLatency=0;
+function displayPitch(){
+  $('pitchValue').textContent=semitones ?
+    (semitones>0?'+':'−')+Math.abs(semitones)+' 半音' : '原调';
+  $('pitchDown').disabled=semitones<=-pitchLimit;
+  $('pitchUp').disabled=semitones>=pitchLimit;
+  $('pitchReset').disabled=!semitones;
+  $('pitchControl').setAttribute('aria-busy',String(!!pitchPending));
+}
+function pitchFallback(){
+  if(pitchNode){
+    pitchNode.disconnect();
+    bus.disconnect(pitchNode);
+    bus.connect(ctx.destination);
+    pitchNode.port.close();
+    pitchNode=null;
+  }
+  semitones=0;pitchLatency=0;
+  displayPitch();
+  note('升降调暂不可用，已保留原调。请刷新或用系统浏览器打开。',4600);
+}
+async function loadPitchNode(){
+  if(!ctx.audioWorklet||!window.AudioWorkletNode||!window.WebAssembly)throw Error('no worklet');
+  let fetchTimer;
+  try{
+    await Promise.race([
+      ctx.audioWorklet.addModule('./pitch-shift.js'),
+      new Promise((_,reject)=>{fetchTimer=setTimeout(()=>reject(Error('pitch download')),14000)})
+    ]);
+  }finally{clearTimeout(fetchTimer)}
+  if(!semitones)return;
+  const node=new AudioWorkletNode(ctx,'choir-pitch',{
+    channelCount:1,channelCountMode:'explicit',outputChannelCount:[1]
+  });
+  let timer;
+  try{
+    const latency=await new Promise((resolve,reject)=>{
+      timer=setTimeout(()=>reject(Error('pitch startup')),5000);
+      node.onprocessorerror=reject;
+      node.port.onmessage=({data})=>{
+        if(!(data.latency>0&&data.latency<.5))reject(Error('pitch engine'));
+        else resolve(data.latency);
+      };
+    });
+    node.port.onmessage=null;
+    node.onprocessorerror=()=>{if(pitchNode===node)pitchFallback()};
+    // One mono sum goes through the same shifter to both speakers.
+    bus.connect(node);
+    node.connect(ctx.destination);
+    bus.disconnect(ctx.destination);
+    pitchNode=node;
+    pitchLatency=latency;
+  }catch(e){
+    node.disconnect();node.port.close();
+    throw e;
+  }finally{clearTimeout(timer)}
+}
+function sendPitch(){
+  pitchNode?.port.postMessage({semitones,playing:!audio.paused});
+}
+function choosePitch(n){
+  semitones=clamp(n,-pitchLimit,pitchLimit);
+  if(pitchNode)sendPitch();
+  else if(!pitchPending&&semitones){
+    try{
+      makeBus();
+      if(ctx.state!=='running')ctx.resume().catch(()=>{});
+      // A single async setup even for rapid taps. Apply the most recent choice.
+      const slow=setTimeout(()=>{if(semitones)note('正在加载升降调功能…',0)},600);
+      pitchPending=loadPitchNode().then(sendPitch).catch(()=>{
+        if(semitones)pitchFallback();
+      }).finally(()=>{
+        clearTimeout(slow);
+        if($('notice').textContent==='正在加载升降调功能…')$('notice').hidden=true;
+        pitchPending=null;displayPitch();
+      });
+    }catch(e){pitchFallback()}
+  }
+  displayPitch();
+}
+// Old cached HTML may still be served during the service worker upgrade.
+if($('pitchControl')){
+  $('pitchDown').onclick=()=>choosePitch(semitones-1);
+  $('pitchUp').onclick=()=>choosePitch(semitones+1);
+  $('pitchReset').onclick=()=>choosePitch(0);
+  displayPitch();
+}
 for(const [id,button,key,symbol,txt] of [['voice','mv','ov','mic','人声'],['backing','mb','ob','song','伴奏']]){
   const el=$(id),btn=$(button);let last=Number(preference(id+'Restore'))||Number(el.value);
   if(preference(id)!==null)el.value=preference(id);
@@ -295,7 +385,9 @@ function draw(force=false){
     lastSeconds=Math.floor(t);$('elapsed').textContent=clock(t);seek.setAttribute('aria-valuetext',clock(t)+' / 06:03')
   }
   if(force||Math.round(t/duration*cw*2)!==lastPixel)paint(t);
-  lyrics(t,force)
+  // Keep the lyric cue lead relative to sound, not the pre-effect clock.
+  const lag=semitones&&pitchNode&&!audio.paused&&dragTime===null ? pitchLatency*audio.playbackRate : 0;
+  lyrics(Math.max(0,t-lag),force)
 }
 function update(){
   if(!audio.paused && !audio.ended && dragTime===null){loopCheck();draw()}

@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#201c22">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
 <title>一路同行 · 万家灯火｜合唱排练室</title>
-<meta name="description" content="一路同行 · 万家灯火｜迎春晚会合唱排练。四首歌曲，同步歌词，独立调节人声和伴奏。">
+<meta name="description" content="一路同行 · 万家灯火｜迎春晚会合唱排练。四首歌曲，同步歌词，整曲升降调，独立调节人声和伴奏音量。">
 <meta name="robots" content="noindex,nofollow,noarchive">
 <link rel="icon" type="image/png" href="./icon.png">
 <link rel="apple-touch-icon" href="./icon.png">
-<link rel="stylesheet" href="./rehearsal.css">
+<link rel="stylesheet" href="./rehearsal.css?v=2">
 </head>
 <body>
 <svg aria-hidden="true" style="position:absolute;width:0;height:0" xmlns="http://www.w3.org/2000/svg">
@@ -48,12 +48,21 @@
   </div><button id="share" aria-label="分享排练链接" title="扫码排练或复制链接" aria-haspopup="dialog"><svg><use href="#i-code"/></svg><span>分享</span></button><button type="button" id="fullscreen" title="全屏排练 (F)" aria-label="全屏排练"><svg><use href="#i-full"/></svg><span>全屏</span></button></div>
 </div></header>
 <main class="room">
-<section class="record" aria-label="音量控制">
+<section class="record" aria-label="音量与升降调">
   <div class="art"><img alt="晚霞中，一座大桥跨过群山间的湖面" src="./cover.jpg" draggable="false"></div>
   <h1>一路同行<span>·</span>万家灯火</h1>
   <div class="mix">
     <div class="level"><button type="button" id="mv" title="静音或恢复人声 (V)" aria-label="人声静音" aria-pressed="false"><svg><use href="#i-mic"/></svg>人声</button><input type="range" min="0" max="100" step="1" value="70" id="voice" aria-label="人声音量"><output for="voice" id="ov">70%</output></div>
     <div class="level"><button type="button" id="mb" title="静音或恢复伴奏" aria-label="伴奏静音" aria-pressed="false"><svg><use href="#i-song"/></svg>伴奏</button><input type="range" min="0" max="100" step="1" value="100" id="backing" aria-label="伴奏音量"><output for="backing" id="ob">100%</output></div>
+  </div>
+  <div id="pitchControl" role="group" aria-label="整曲升降调，人声和伴奏同步变化" title="整首串烧的人声和伴奏同步升降调，速度不变">
+    <span>升降调</span>
+    <div class="pitchSteps">
+      <button type="button" id="pitchDown" aria-label="降低一个半音" title="降低一个半音"><svg aria-hidden="true"><use href="#i-lower"/></svg></button>
+      <output for="pitchDown pitchUp pitchReset" id="pitchValue" aria-live="polite" aria-atomic="true">原调</output>
+      <button type="button" id="pitchUp" aria-label="升高一个半音" title="升高一个半音"><svg aria-hidden="true"><use href="#i-higher"/></svg></button>
+    </div>
+    <button type="button" id="pitchReset" aria-label="恢复原调" title="恢复原调" disabled>还原</button>
   </div>
 </section>
 <section class="lyrics" aria-label="同步歌词">
@@ -101,6 +110,6 @@
   <input id="copyText" aria-label="排练链接" readonly hidden>
 </dialog>
 <noscript>请在启用 JavaScript 的浏览器中打开本文件。</noscript>
-<script src="./player.js"></script>
+<script src="./player.js?v=2"></script>
 </body>
 </html>
